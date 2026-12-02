@@ -38,15 +38,61 @@ struct IndexState {
 	// (chunked: snapshots are cheap and a change copies only one chunk)
 	private(set) var records = RecordStore()
 	// FileRecord.id -> position in records
-	private(set) var positions: [UInt64: Int] = [:]
+	private var positions = PositionTable()
+	// the folders of the entries, so new entries share them
+	private var folders = FolderTable()
 
 	// builds the state from a list of records, dropping duplicate paths
 	init(inRecords: [FileRecord] = []) {
-		positions.reserveCapacity(inRecords.count)
-		for vRecord in inRecords where positions[vRecord.id] == nil {
-			positions[vRecord.id] = records.count
-			records.append(vRecord)
+		positions = PositionTable(minimumCapacity: inRecords.count)
+		for vRecord in inRecords where position(of: vRecord.id) == nil {
+			records.append(sharingFolder(vRecord))
+			positions.insert(vRecord.id, at: records.count - 1, in: records)
 		}
+	}
+
+	// builds the state around a loaded store whose entries already share
+	// inFolders. Duplicate paths (a damaged cache) are dropped.
+	init(inStore: RecordStore, inFolders: [Folder]) {
+		records = inStore
+		for vFolder in inFolders {
+			_ = folders.shared(vFolder)
+		}
+		positions = PositionTable(minimumCapacity: inStore.count)
+		var vDuplicates: [Int] = []	// positions of second copies
+		indexPositions(inDuplicates: &vDuplicates)
+		if !vDuplicates.isEmpty {
+			// the first copy of each path stays
+			for vPos in vDuplicates.sorted(by: >) {
+				records.removeSwapping(at: vPos)
+			}
+			positions = PositionTable(minimumCapacity: records.count)
+			vDuplicates.removeAll()
+			indexPositions(inDuplicates: &vDuplicates)
+		}
+	}
+
+	// fills positions from the store, collecting the positions of entries
+	// whose id was already seen
+	private mutating func indexPositions(inDuplicates: inout [Int]) {
+		for vChunkIndex in 0..<records.chunkCount {
+			let vBase = vChunkIndex << RecordStore.kShift
+			let vIds = records.chunk(at: vChunkIndex).ids
+			for vI in 0..<vIds.count {
+				if position(of: vIds[vI]) == nil {
+					positions.insert(vIds[vI], at: vBase + vI, in: records)
+				} else {
+					inDuplicates.append(vBase + vI)
+				}
+			}
+		}
+	}
+
+	// inRecord with its folder replaced by the shared one for that path
+	private mutating func sharingFolder(_ inRecord: FileRecord) -> FileRecord {
+		let vFolder = folders.shared(inRecord.folder)
+		if vFolder === inRecord.folder { return inRecord }
+		return inRecord.moved(toFolder: vFolder)
 	}
 
 	// number of indexed entries
@@ -54,7 +100,15 @@ struct IndexState {
 
 	// true when the given absolute path is indexed
 	func contains(inPath: String) -> Bool {
-		return positions[FileRecord.pathHash(inPath)] != nil
+		return position(of: FileRecord.pathHash(inPath)) != nil
+	}
+
+	// number of folders the state keeps for sharing
+	var folderCount: Int { folders.count }
+
+	// position in records of the entry with id inId, if indexed
+	func position(of inId: UInt64) -> Int? {
+		return positions.position(of: inId, in: records)
 	}
 
 	// ===========================
@@ -64,28 +118,29 @@ struct IndexState {
 	// inserts or replaces a record; returns true if the index changed
 	@discardableResult
 	mutating func upsert(_ inRecord: FileRecord) -> Bool {
-		if let vPos = positions[inRecord.id] {
-			if records[vPos] == inRecord { return false }
-			records[vPos] = inRecord
+		if let vPos = position(of: inRecord.id) {
+			if records.isSame(at: vPos, as: inRecord) { return false }
+			// same id, same path: the stored folder is the right one
+			let vFolder = records.folder(at: vPos)
+			records[vPos] = vFolder === inRecord.folder ? inRecord : inRecord.moved(toFolder: vFolder)
 			return true
 		}
-		positions[inRecord.id] = records.count
-		records.append(inRecord)
+		records.append(sharingFolder(inRecord))
+		positions.insert(inRecord.id, at: records.count - 1, in: records)
 		return true
 	}
 
 	// removes the records at the given positions (swap-with-last, O(k))
 	private mutating func remove(inPositions: [Int]) {
 		for vPos in inPositions.sorted(by: >) {
-			let vRemovedId = records[vPos].id
+			// the table first, while it still agrees with the store: it
+			// reads the ids of the entries it probes from there
+			positions.remove(records.id(at: vPos), in: records)
 			let vLast = records.count - 1
 			if vPos != vLast {
-				let vMoved = records[vLast]
-				records[vPos] = vMoved
-				positions[vMoved.id] = vPos
+				positions.move(records.id(at: vLast), to: vPos, in: records)
 			}
-			records.removeLast()
-			positions.removeValue(forKey: vRemovedId)
+			records.removeSwapping(at: vPos)
 		}
 	}
 
@@ -103,9 +158,9 @@ struct IndexState {
 		var vPositions = Set<Int>()
 		var vDirPrefixes: [String] = []
 		for vPath in inPaths {
-			guard let vPos = positions[FileRecord.pathHash(vPath)] else { continue }
+			guard let vPos = position(of: FileRecord.pathHash(vPath)) else { continue }
 			vPositions.insert(vPos)
-			if records[vPos].isDirectory {
+			if records.isDirectory(at: vPos) {
 				vDirPrefixes.append(vPath)
 			}
 		}
@@ -120,7 +175,7 @@ struct IndexState {
 	func count(inRoot: String, inWithin: SubtreeMatcher? = nil) -> Int {
 		let vPositions = records.positions(coveredBy: SubtreeMatcher(inRoots: [inRoot]))
 		guard let vWithin = inWithin else { return vPositions.count }
-		return vPositions.reduce(0) { $0 + (vWithin.covers(inRecord: records[$1]) ? 1 : 0) }
+		return vPositions.reduce(0) { $0 + (vWithin.covers(inId: records.id(at: $1), inFolder: records.folder(at: $1)) ? 1 : 0) }
 	}
 
 	// replaces everything at and below each root with the given records
@@ -186,11 +241,11 @@ struct IndexState {
 
 		// parents before children, so a new folder and its new files arriving
 		// in the same batch are accepted in one pass
-		let vUpserts = inChanges.upserts.sorted { $0.parentPath.utf8.count < $1.parentPath.utf8.count }
+		let vUpserts = inChanges.upserts.sorted { $0.folder.pathBytes.count < $1.folder.pathBytes.count }
 		for vRecord in vUpserts {
 			let vIsRoot = inRoots.contains(vRecord.fullPath)
-			guard vIsRoot || contains(inPath: vRecord.parentPath) else { continue }
-			let vIsNew = positions[vRecord.id] == nil
+			guard vIsRoot || position(of: vRecord.folder.id) != nil else { continue }
+			let vIsNew = position(of: vRecord.id) == nil
 			// a folder that just appeared is not added here: its walk adds
 			// it (with its contents) once complete. Until then it looks
 			// missing, so an interrupted walk is redone on the next launch
@@ -277,28 +332,23 @@ struct IndexState {
 		var vKept = Set<UInt64>()
 		vKept.reserveCapacity(records.count)
 		var vDrop: [Int] = []
-		var vLastParent = ""
-		var vLastParentId: UInt64 = 0
 		for vPos in positionsByDepth() {
-			let vRecord = records[vPos]
-			if vRecord.parentPath != vLastParent {
-				vLastParent = vRecord.parentPath
-				vLastParentId = FileRecord.pathHash(vLastParent)
-			}
+			let vId = records.id(at: vPos)
+			let vParentId = records.folder(at: vPos).id
 			var vKeep: Bool
-			if vRootIds.contains(vRecord.id) {
+			if vRootIds.contains(vId) {
 				// a root under an exclusion (rare): full check
-				vKeep = !inExclusions.isExcluded(inPath: vRecord.fullPath)
+				vKeep = !inExclusions.isExcluded(inPath: records[vPos].fullPath)
 			} else {
-				vKeep = vKept.contains(vLastParentId)
-					&& !vRecord.name.hasPrefix(".")
-					&& !inExclusions.pathIds.contains(vRecord.id)
-				if vKeep, vRecord.isDirectory, vRootIds.contains(vLastParentId), let vCheck = inIsHidden {
-					vKeep = !vCheck(vRecord.fullPath)
+				vKeep = vKept.contains(vParentId)
+					&& records.nameBytes(at: vPos).first != UInt8(ascii: ".")
+					&& !inExclusions.pathIds.contains(vId)
+				if vKeep, records.isDirectory(at: vPos), vRootIds.contains(vParentId), let vCheck = inIsHidden {
+					vKeep = !vCheck(records[vPos].fullPath)
 				}
 			}
 			if vKeep {
-				vKept.insert(vRecord.id)
+				vKept.insert(vId)
 			} else {
 				vDrop.append(vPos)
 			}
@@ -315,12 +365,11 @@ struct IndexState {
 		var vMaxLength = 0
 		for vChunkIndex in 0..<records.chunkCount {
 			let vBase = vChunkIndex << RecordStore.kShift
-			records.chunk(at: vChunkIndex).withUnsafeBufferPointer { vBuffer in
-				for vI in vBuffer.indices {
-					let vLength = vBuffer[vI].parentPath.utf8.count
-					vLengths[vBase + vI] = vLength
-					vMaxLength = max(vMaxLength, vLength)
-				}
+			let vFolders = records.chunk(at: vChunkIndex).folders
+			for vI in 0..<vFolders.count {
+				let vLength = vFolders[vI].pathBytes.count
+				vLengths[vBase + vI] = vLength
+				vMaxLength = max(vMaxLength, vLength)
 			}
 		}
 		var vStarts = [Int](repeating: 0, count: vMaxLength + 2)
@@ -343,10 +392,16 @@ struct IndexState {
 	// the slack can amount to hundreds of MB.
 	func compacted() -> IndexState {
 		var vResult = IndexState()
-		vResult.records = RecordStore(records)
-		vResult.positions = Dictionary(minimumCapacity: positions.count)
-		for (vKey, vValue) in positions {
-			vResult.positions[vKey] = vValue
+		vResult.records = records.compacted()
+		vResult.positions = positions.compacted(in: vResult.records)
+		// rebuilt from the entries (the folders of deleted entries go):
+		// sweeping a copy of the table can't tell, since self still shares it
+		for vChunkIndex in 0..<vResult.records.chunkCount {
+			var vLast: Folder?
+			for vFolder in vResult.records.chunk(at: vChunkIndex).folders where vFolder !== vLast {
+				_ = vResult.folders.shared(vFolder)
+				vLast = vFolder
+			}
 		}
 		return vResult
 	}
@@ -362,7 +417,8 @@ struct IndexState {
 	// gone. Safe to call on any thread.
 	static func resolve(inChanges: [FSChange],
 						inExclusions: ExclusionMatcher,
-						inGuard: RootGuard = RootGuard()) -> ResolvedChanges {
+						inGuard: RootGuard = RootGuard(),
+						inRoots: [String] = []) -> ResolvedChanges {
 		var vResult = ResolvedChanges()
 		var vSeen = Set<String>()
 		var vRescanSeen = Set<String>()
@@ -374,6 +430,16 @@ struct IndexState {
 				continue
 			}
 			if vChange.isVolumeEvent || inGuard.isOffline(inPath: vChange.path) {
+				continue
+			}
+			// inside a hidden folder (.git, .build, node caches...): nothing
+			// there is indexed, so no stat and no rescan, just a removal
+			// (a no-op unless the entry itself was indexed). Builds and
+			// test runs churn such folders at thousands of files a second.
+			if isInsideHiddenFolder(inPath: vChange.path, inRoots: inRoots) {
+				if vSeen.insert(vChange.path).inserted {
+					vResult.removals.append(vChange.path)
+				}
 				continue
 			}
 			if vChange.mustScanSubDirs {
@@ -418,6 +484,26 @@ struct IndexState {
 		}
 		return vResult
 	}
+
+	// true when inPath lies below a dot-named folder (or is dot-named
+	// itself) somewhere under the deepest of inRoots holding it: such
+	// entries are hidden and never indexed. The root's own path doesn't
+	// count, so a root like ~/.config is indexed as usual. False when no
+	// root holds inPath.
+	static func isInsideHiddenFolder(inPath: String, inRoots: [String]) -> Bool {
+		var vRoot: String?	// deepest root holding inPath
+		for vCandidate in inRoots where RootGuard.isAtOrBelow(inPath: inPath, inRoot: vCandidate) {
+			if vRoot == nil || vCandidate.utf8.count > vRoot!.utf8.count { vRoot = vCandidate }
+		}
+		guard let vFound = vRoot else { return false }
+		let vRest = inPath.utf8.dropFirst(vFound == "/" ? 0 : vFound.utf8.count)
+		var vAfterSlash = false	// previous byte was a "/"
+		for vByte in vRest {
+			if vAfterSlash && vByte == UInt8(ascii: ".") { return true }
+			vAfterSlash = vByte == UInt8(ascii: "/")
+		}
+		return false
+	}
 }
 
 // RecordStore scans by folder, shared by IndexState and snapshots
@@ -426,22 +512,22 @@ extension RecordStore {
 	// positions of the records covered by inMatcher (the folders and
 	// everything below them). Reads records in place, chunk by chunk, and
 	// reuses the answer while consecutive records share a parent folder.
+	// Reads the columns: no record is built.
 	func positions(coveredBy inMatcher: SubtreeMatcher) -> [Int] {
 		var vResult: [Int] = []
-		var vLastParent = ""
+		var vLastFolder: Folder?
 		var vLastInside = false
 		for vChunkIndex in 0..<chunkCount {
 			let vBase = vChunkIndex << RecordStore.kShift
-			chunk(at: vChunkIndex).withUnsafeBufferPointer { vBuffer in
-				for vI in vBuffer.indices {
-					let vParent = vBuffer[vI].parentPath
-					if vParent != vLastParent {
-						vLastInside = inMatcher.containsChild(inParentPath: vParent)
-						vLastParent = vParent
-					}
-					if vLastInside || inMatcher.isRoot(inId: vBuffer[vI].id) {
-						vResult.append(vBase + vI)
-					}
+			let vChunk = chunk(at: vChunkIndex)
+			for vI in 0..<vChunk.count {
+				let vFolder = vChunk.folders[vI]
+				if vFolder !== vLastFolder {
+					vLastInside = inMatcher.containsChild(inParentBytes: vFolder.pathBytes)
+					vLastFolder = vFolder
+				}
+				if vLastInside || inMatcher.isRoot(inId: vChunk.ids[vI]) {
+					vResult.append(vBase + vI)
 				}
 			}
 		}
@@ -488,7 +574,8 @@ struct SubtreeMatcher {
 	// prefixes, only the greatest one sorting at or before "parent/" can
 	// be such a prefix (everything between a prefix and a string it starts
 	// would start with it too, i.e. be nested in it).
-	private func containsChild(inParentBytes: UnsafeBufferPointer<UInt8>) -> Bool {
+	func containsChild(inParentBytes: UnsafeBufferPointer<UInt8>) -> Bool {
+		guard !prefixes.isEmpty else { return false }
 		var vLow = 0
 		var vHigh = prefixes.count
 		while vLow < vHigh {
@@ -520,7 +607,12 @@ struct SubtreeMatcher {
 
 	// true if the record is one of the folders or lies below one
 	func covers(inRecord: FileRecord) -> Bool {
-		return isRoot(inRecord: inRecord) || containsChild(inParentPath: inRecord.parentPath)
+		return isRoot(inRecord: inRecord) || containsChild(inParentBytes: inRecord.folder.pathBytes)
+	}
+
+	// covers for the entry of id inId in folder inFolder
+	func covers(inId: UInt64, inFolder: Folder) -> Bool {
+		return isRoot(inId: inId) || containsChild(inParentBytes: inFolder.pathBytes)
 	}
 
 	// removes duplicates and paths nested under another path of the list,

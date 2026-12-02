@@ -1,16 +1,18 @@
 import Foundation
 import Darwin
 
-// IndexerLock enforces single-writer access to the on-disk index using a
-// POSIX advisory lock (fcntl F_SETLK) on a sentinel file. Whoever grabs the
-// lock is the canonical indexer; competing processes (a second GUI, an old
-// service that didn't exit cleanly) fall back to reader mode and just watch
-// the cache file for updates.
+// IndexerLock enforces single-writer access to the on-disk index using an
+// advisory flock(2) on a sentinel file. Whoever grabs the lock is the
+// canonical indexer; competing processes (a second GUI, an old service that
+// didn't exit cleanly) fall back to reader mode and just watch the cache
+// file for updates.
 //
 // The lock is released automatically when the process exits or when unlock()
-// closes the file descriptor. POSIX file locks have a known footgun: closing
-// ANY descriptor on the file releases all locks held by this process. The
-// class owns the fd exclusively and never re-opens it.
+// closes the file descriptor. flock rather than fcntl (POSIX) locks: a POSIX
+// lock is dropped when the process closes ANY descriptor on the file, and
+// the diagnostics read the holder's pid from this same file every few
+// seconds - which silently released the lock and let a second indexer in.
+// A flock belongs to this descriptor only.
 final class IndexerLock {
 
 	// path of the lock sentinel file (one per cache location)
@@ -39,20 +41,10 @@ final class IndexerLock {
 			withIntermediateDirectories: true
 		)
 
-		let vFd = open(path, O_CREAT | O_RDWR, 0o644)
+		let vFd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
 		if vFd < 0 { return false }
 
-		var vLock = flock(
-			l_start: 0,
-			l_len: 0,
-			l_pid: 0,
-			l_type: Int16(F_WRLCK),
-			l_whence: Int16(SEEK_SET)
-		)
-		let vResult = withUnsafeMutablePointer(to: &vLock) { vPtr in
-			fcntl(vFd, F_SETLK, vPtr)
-		}
-		if vResult < 0 {
+		if flock(vFd, LOCK_EX | LOCK_NB) != 0 {
 			close(vFd)
 			return false
 		}

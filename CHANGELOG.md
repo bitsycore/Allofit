@@ -2,6 +2,32 @@
 
 All notable changes to Allofit are documented here.
 
+## [1.0.13] - 2026-12-02
+
+### Fixed
+
+- **Accented names saved in decomposed form weren't found.** Many macOS apps write "é" as "e" plus a combining accent. A name stored that way and already in lowercase, such as `résumé.pdf`, didn't match a search for `résumé`, and sorted in the wrong place. The index is corrected when it loads, with no reindex needed.
+- **A path pattern with many `*` could freeze the search**, for example `"**/a*a*a*a*a*b/"` against deep folders. Matching now remembers the combinations that already failed, so it stays fast with any pattern.
+- **Two indexers could write the index at the same time:** a status check of the indexer lock released that lock. Saving in that state could overwrite the newer index with an older one.
+- **The index file could be read by other users while being saved:** the temporary file is now private from its creation, not only after it's written.
+- **A failed save wasn't retried** until the next file change. It's now retried at the next autosave.
+- **The background service forgot its place in the change history while it re-read a folder after a restart.** Stopping it during that read made the next start read everything again.
+- **A full reindex that finished after the background service took over** could overwrite the service's newer index.
+- **Settings → Folders froze while a network share didn't answer.** Folders are now checked in the background. File changes only wait on the shares they concern.
+- Folder re-reads requested during a reindex could be skipped.
+
+### Changed
+
+- **Much faster startup, saves and less memory, with a new index format.** Measured on an index of 3.6 million entries:
+  - Loading the index takes 0.15 s instead of 2.4 s. It's read in parallel, straight into memory, without unpacking the whole file first.
+  - Saving takes 0.08 s instead of 1.1 s, and the file is 82 MB instead of 138 MB.
+  - The index uses 440 MB of memory instead of 990 MB. Entries are packed in columns, a folder's path is kept once for all its entries, and lowercase copies of names are only kept when needed.
+
+  The previous index file still loads, and is saved again in the new format shortly after. An older Allofit can't read the new format and indexes again from scratch. If you use the background service, reinstall it after updating (Settings → Service) so it writes the new format too.
+- **Faster sorting of large result lists:** sorting by name is several times faster (about 1 s for 3.6 million entries), and a sort still running stops as soon as you type something else.
+- **Sorting by path ignores case**, like sorting by name.
+- **Less work during builds and test runs:** changes inside hidden folders such as `.git`, `.build` or caches are dropped without reading each file, and those folders are no longer read again when macOS asks for a rescan. Nothing in them is indexed anyway.
+
 ## [1.0.12] - 2026-11-18
 
 ### Fixed

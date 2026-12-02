@@ -192,13 +192,17 @@ final class AppModel: ObservableObject {
 	// subtree walks started but not merged yet
 	private var rescansInFlight = 0
 	// subtree walks queued on walkQueue that haven't started yet
-	private var queuedWalks: [(path: String, isRescan: Bool)] = []
+	// (with the index generation they were started for)
+	private var queuedWalks: [(path: String, isRescan: Bool, generation: Int)] = []
 	// event id to save while rescans are in flight: the id from before the
 	// changes that triggered them, so a quit or crash mid-walk replays those
 	// changes instead of losing the folders' contents for good
 	private var rescanFloorEventId: UInt64?
 	// a reader-mode reload skipped (throttled or no window visible)
 	private var pendingReaderReload = false
+	// bumped at each bootstrap (role change): work started under a previous
+	// role, such as a rebuild, must not write this role's cache
+	private var bootEpoch = 0
 	// service mode the current role was started with (see activeServiceMode)
 	private(set) var bootMode: Preferences.ServiceMode = .none
 	// bumped whenever the whole index is replaced, so a subtree rescan that
@@ -339,6 +343,7 @@ final class AppModel: ObservableObject {
 	// path, and starts the right watcher set. Safe to call repeatedly.
 	private func bootstrap() {
 		tearDownActiveMode()
+		bootEpoch &+= 1
 
 		let vMode = activeServiceMode
 		bootMode = vMode
@@ -371,23 +376,35 @@ final class AppModel: ObservableObject {
 		// Mac (a test suite running) throttled a 10 s load to over a minute.
 		ioQueue.async(qos: .userInitiated, flags: .enforceQoS) { [weak self] in
 			// decompress + parse + reconcile off-main (the expensive part)
-			let vCache = IndexStore.load(from: vCacheURL)
-			var vState = IndexState(inRecords: vCache?.records ?? [])
+			// the loaded cache is let go before the prune: its store shares
+			// chunks with the state, so each chunk the prune changes would
+			// otherwise be copied
+			var vState = IndexState()
+			var vLoadedEventId: UInt64?		// the cache's event id, nil without a cache
+			var vIsLegacy = false			// the cache was in the older format
+			do {
+				let vCache = IndexStore.load(from: vCacheURL)
+				vState = vCache?.makeState() ?? IndexState()
+				vLoadedEventId = vCache?.lastEventId
+				vIsLegacy = vCache?.isLegacy ?? false
+			}
 			// as the indexer, drop what no longer matches the configuration
 			// (removed roots, new exclusions, orphans from older versions)
 			let vPruned = vIsIndexer ? vState.prune(inRoots: vRoots, inExclusions: vMatcher, inIsHidden: FileIndexer.isHidden) : 0
 			DispatchQueue.main.async {
 				guard let vSelf = self else { return }
-				if let vCache = vCache {
+				if let vEventId = vLoadedEventId {
 					NSLog("[Allofit GUI] loaded %d records from cache (%d pruned)",
 						  vState.count, vPruned)
-					vSelf.lastEventId = vCache.lastEventId
+					vSelf.lastEventId = vEventId
 				} else {
 					NSLog("[Allofit GUI] cache load returned nil (file missing or invalid)")
 					vSelf.lastEventId = 0
 				}
 				vSelf.replaceIndex(inState: vState)
-				vSelf.dirty = vPruned > 0
+				// an index read from the older format is saved again soon in
+				// the current one (the indexer only: readers don't write)
+				vSelf.dirty = vPruned > 0 || (vSelf.isIndexer && vIsLegacy)
 				vSelf.isLoadingCache = false
 				if vSelf.isIndexer {
 					vSelf.startIndexerMode()
@@ -417,7 +434,7 @@ final class AppModel: ObservableObject {
 		let vRoots = VolumeManager.effectiveRoots(inPreferences: prefs)
 		let vMatcher = ExclusionMatcher(inExclusions: prefs.excludedPaths)
 		let vStartId = UInt64(FSEventsGetCurrentEventId())
-		let vIoQueue = ioQueue
+		let vEpoch = bootEpoch
 		// partial results only when there is nothing to show yet (first
 		// run): a manual rebuild keeps the old index visible until the end
 		let vPublishPartial = records.count == 0
@@ -470,14 +487,16 @@ final class AppModel: ObservableObject {
 				}
 			}
 			let vState = IndexState(inRecords: vAccumulated)
-			// persist off-main (on the save queue, so it never races another
-			// save) before bouncing back: main never sees the LZ4 cost
-			vIoQueue.sync {
-				IndexStore.save(inRecords: vState.records, inLastEventId: vStartId)
-			}
 			DispatchQueue.main.async {
-				self?.noteKept(inRoots: vSpared)
-				self?.applyFreshIndex(inState: vState, inEventId: vStartId)
+				guard let vSelf = self else { return }
+				// the role changed meanwhile (a service was installed): this
+				// process no longer owns the cache, so drop the result
+				guard vSelf.bootEpoch == vEpoch, vSelf.isIndexer else {
+					vSelf.isIndexing = false
+					return
+				}
+				vSelf.noteKept(inRoots: vSpared)
+				vSelf.applyFreshIndex(inState: vState, inEventId: vStartId)
 			}
 		}
 	}
@@ -622,9 +641,11 @@ final class AppModel: ObservableObject {
 		isSaving = true
 		ioQueue.async { [weak self] in
 			let vStart = Date()
-			IndexStore.save(inRecords: vRecords, inLastEventId: vEventId)
+			let vSaved = IndexStore.save(inStore: vRecords, inLastEventId: vEventId)
 			let vDuration = Date().timeIntervalSince(vStart)
 			DispatchQueue.main.async {
+				// not written (disk full...): still unsaved, retried later
+				if !vSaved { self?.dirty = true }
 				self?.isSaving = false
 				self?.lastSaveDuration = vDuration
 				self?.lastSaveEnd = Date()
@@ -650,7 +671,7 @@ final class AppModel: ObservableObject {
 		let vEventId = rescanFloorEventId ?? lastEventId
 		dirty = false
 		ioQueue.sync {
-			IndexStore.save(inRecords: vRecords, inLastEventId: vEventId)
+			_ = IndexStore.save(inStore: vRecords, inLastEventId: vEventId)
 		}
 	}
 
@@ -687,7 +708,7 @@ final class AppModel: ObservableObject {
 		// (an unmounted one is walked when its volume mounts)
 		let vFloor = lastEventId
 		readIndex({ vState in
-			vRoots.filter { !vState.contains(inPath: $0) && VolumeManager.isReachable(inPath: $0) }
+			vRoots.filter { !vState.contains(inPath: $0) }
 		}) { [weak self] vMissing in
 			guard !vMissing.isEmpty else { return }
 			// nothing below a missing root is indexed: stream it in
@@ -732,8 +753,8 @@ final class AppModel: ObservableObject {
 		let vChanges = inPending.drain()
 		// an early catch-up flush may already have taken everything
 		guard !vChanges.isEmpty else { return }
-		let vGuard = RootGuard.current(inRoots: inRoots, inProtected: inProtected)
-		let vResolved = IndexState.resolve(inChanges: vChanges, inExclusions: inExclusions, inGuard: vGuard)
+		let vGuard = RootGuard.current(inRoots: inRoots, inProtected: inProtected, inTouching: vChanges.map { $0.path })
+		let vResolved = IndexState.resolve(inChanges: vChanges, inExclusions: inExclusions, inGuard: vGuard, inRoots: inRoots)
 		DispatchQueue.main.async { [weak inModel] in
 			inModel?.applyResolvedChanges(inResolved: vResolved, inGuard: vGuard)
 		}
@@ -826,13 +847,18 @@ final class AppModel: ObservableObject {
 		// file activity macOS can ask for the same rescan (a whole root)
 		// in batch after batch, which would queue full walks back to back.
 		// A rescan covers new folders too (it replaces), not the reverse.
+		// Only walks of the current index generation count: an older one
+		// will be discarded when it ends, so it covers nothing.
+		let vCurrent = indexGeneration
 		let vRoots = SubtreeMatcher.minimalRoots(inPaths: inPaths).filter { vPath in
 			!queuedWalks.contains { vQueued in
-				(vQueued.isRescan || inNewFolders) && RootGuard.isAtOrBelow(inPath: vPath, inRoot: vQueued.path)
+				vQueued.generation == vCurrent
+					&& (vQueued.isRescan || inNewFolders)
+					&& RootGuard.isAtOrBelow(inPath: vPath, inRoot: vQueued.path)
 			}
 		}
 		guard !vRoots.isEmpty else { return }
-		let vQueued = vRoots.map { (path: $0, isRescan: !inNewFolders) }
+		let vQueued = vRoots.map { (path: $0, isRescan: !inNewFolders, generation: vCurrent) }
 		queuedWalks.append(contentsOf: vQueued)
 		if inAnnounce {
 			for vRoot in vRoots where !scans.contains(where: { $0.path == vRoot }) {
@@ -851,7 +877,9 @@ final class AppModel: ObservableObject {
 			// started: later requests need a walk of their own again
 			DispatchQueue.main.async {
 				self?.queuedWalks.removeAll { vEntry in
-					vQueued.contains { $0.path == vEntry.path && $0.isRescan == vEntry.isRescan }
+					vQueued.contains {
+						$0.path == vEntry.path && $0.isRescan == vEntry.isRescan && $0.generation == vEntry.generation
+					}
 				}
 			}
 			var vRecords: [FileRecord] = []
@@ -862,6 +890,10 @@ final class AppModel: ObservableObject {
 			let vRootIds = Set(vRoots.map { FileRecord.pathHash($0) })
 			var vHeldRoots: [FileRecord] = []
 			for vPath in vRoots {
+				// a root whose drive or share isn't mounted is walked when it
+				// mounts (checked here, on the walk queue: a hung share must
+				// not block the index or the window)
+				if inNewFolders && !VolumeManager.isReachable(inPath: vPath) { continue }
 				var vFound = 0
 				// per-subtree autoreleasepool keeps the walk's autoreleased
 				// URL/stat objects from accumulating across subtrees
@@ -891,7 +923,7 @@ final class AppModel: ObservableObject {
 			}
 			let vFinal = vRecords + vHeldRoots
 			// checked after the walk: a share unmounted meanwhile looks empty
-			let vGuard = RootGuard.current(inRoots: vGuardRoots, inProtected: vProtected)
+			let vGuard = RootGuard.current(inRoots: vGuardRoots, inProtected: vProtected, inTouching: vRoots)
 			DispatchQueue.main.async {
 				guard let vSelf = self else { return }
 				// the walk counts as done (and the saved event id may move
@@ -1004,7 +1036,7 @@ final class AppModel: ObservableObject {
 		indexGeneration &+= 1
 		mutateIndex({ vState in
 			let vRemoved = vState.prune(inRoots: vRootSet, inExclusions: vMatcher, inIsHidden: FileIndexer.isHidden)
-			let vMissing = vRoots.filter { !vState.contains(inPath: $0) && VolumeManager.isReachable(inPath: $0) }
+			let vMissing = vRoots.filter { !vState.contains(inPath: $0) }
 			return (vRemoved, vMissing)
 		}) { [weak self] vResult in
 			guard let vSelf = self, vSelf.isIndexer else { return }
@@ -1139,8 +1171,8 @@ final class AppModel: ObservableObject {
 			// burst (e.g. spotlight reindexing, temp files in /var). The
 			// count check lets partial saves of a first scan through (the
 			// daemon keeps the event id at 0 until the scan completes).
-			if vCache.lastEventId == vCurrentEventId && vCache.records.count == vCurrentCount { return }
-			let vState = IndexState(inRecords: vCache.records)
+			if vCache.lastEventId == vCurrentEventId && vCache.count == vCurrentCount { return }
+			let vState = vCache.makeState()
 			DispatchQueue.main.async {
 				guard let vSelf = self, !vSelf.isIndexer else { return }
 				vSelf.lastEventId = vCache.lastEventId
@@ -1209,12 +1241,14 @@ final class AppModel: ObservableObject {
 		recordsChanged.send()
 	}
 
-	// installs a freshly-built index and starts watching for changes
+	// installs a freshly-built index, starts watching for changes
+	// and saves it (on ioQueue, so the LZ4 cost never reaches main)
 	private func applyFreshIndex(inState: IndexState, inEventId: UInt64) {
 		replaceIndex(inState: inState)
 		lastEventId = inEventId
 		isIndexing = false
-		dirty = false
+		dirty = true
+		saveCache(inForce: true)
 		if isIndexer {
 			startWatching(inSinceWhen: inEventId)
 		}

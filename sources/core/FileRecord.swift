@@ -1,8 +1,9 @@
 import Foundation
 
-// FileRecord stores the minimum metadata needed to display and search a single
-// filesystem entry. Keeping only names and small fixed-size fields lets the
-// in-memory index scale to hundreds of thousands of entries.
+// FileRecord is one filesystem entry as handed to the UI, the actions and
+// the index updates. The index itself doesn't keep FileRecords: RecordStore
+// holds the same values packed in columns, and builds a FileRecord on
+// demand (see RecordStore). The parent folder is a shared Folder.
 struct FileRecord: Identifiable, Hashable, Sendable {
 
 	// stable identifier derived from the absolute path (see pathHash). Also
@@ -12,8 +13,8 @@ struct FileRecord: Identifiable, Hashable, Sendable {
 	let id: UInt64
 	// last path component (file or directory name)
 	let name: String
-	// parent directory absolute path (interned: siblings share one buffer)
-	let parentPath: String
+	// parent directory, shared with the entry's siblings
+	let folder: Folder
 	// size in bytes (0 for directories)
 	let size: Int64
 	// creation timestamp
@@ -25,30 +26,68 @@ struct FileRecord: Identifiable, Hashable, Sendable {
 	// lowercased, NFC-normalized name used for case-insensitive matching.
 	// Shares the name's storage when the name is already in that form.
 	let nameLower: String
-	// lowercased, NFC-normalized parent path for path terms. Interned like
-	// parentPath when built through a PathInterner, so a folder's entries
-	// share one copy and path searches do no per-record string work.
-	let parentLower: String
 
-	// builds a record; inParentLower is the precomputed search form of the
-	// parent path (computed here when nil)
+	// builds a record in inFolder
 	init(name inName: String,
-		 parentPath inParentPath: String,
-		 parentLower inParentLower: String? = nil,
+		 folder inFolder: Folder,
 		 size inSize: Int64,
 		 dateCreated inDateCreated: Date,
 		 dateModified inDateModified: Date,
 		 isDirectory inIsDirectory: Bool) {
-		self.id = FileRecord.pathHash(inParent: inParentPath, inName: inName)
+		self.id = inFolder.childId(inName: inName)
 		self.name = inName
-		self.parentPath = inParentPath
-		self.parentLower = inParentLower ?? FileRecord.sharedSearchForm(of: inParentPath)
+		self.folder = inFolder
 		self.size = inSize
 		self.dateCreated = inDateCreated
 		self.dateModified = inDateModified
 		self.isDirectory = inIsDirectory
 		self.nameLower = FileRecord.sharedSearchForm(of: inName)
 	}
+
+	// builds a record in a folder of its own (tests, one-off records: the
+	// index shares folders between siblings when it stores them)
+	init(name inName: String,
+		 parentPath inParentPath: String,
+		 size inSize: Int64,
+		 dateCreated inDateCreated: Date,
+		 dateModified inDateModified: Date,
+		 isDirectory inIsDirectory: Bool) {
+		self.init(name: inName, folder: Folder(path: inParentPath), size: inSize,
+				  dateCreated: inDateCreated, dateModified: inDateModified, isDirectory: inIsDirectory)
+	}
+
+	// record with every value given, id and search form included (built
+	// back from RecordStore's columns, which hold them already)
+	init(id inId: UInt64,
+		 name inName: String,
+		 nameLower inNameLower: String,
+		 folder inFolder: Folder,
+		 size inSize: Int64,
+		 dateCreated inDateCreated: Date,
+		 dateModified inDateModified: Date,
+		 isDirectory inIsDirectory: Bool) {
+		self.id = inId
+		self.name = inName
+		self.nameLower = inNameLower
+		self.folder = inFolder
+		self.size = inSize
+		self.dateCreated = inDateCreated
+		self.dateModified = inDateModified
+		self.isDirectory = inIsDirectory
+	}
+
+	// the same record in inFolder, which must have the same path as its
+	// own (used to share one Folder between siblings)
+	func moved(toFolder inFolder: Folder) -> FileRecord {
+		return FileRecord(id: id, name: name, nameLower: nameLower, folder: inFolder, size: size,
+						  dateCreated: dateCreated, dateModified: dateModified, isDirectory: isDirectory)
+	}
+
+	// parent directory absolute path
+	var parentPath: String { folder.path }
+	// lowercased, NFC-normalized parent path (allocates: hot loops read
+	// folder.searchText instead)
+	var parentLower: String { folder.lower }
 
 	// returns the absolute full path computed from parent and name
 	var fullPath: String {
@@ -73,7 +112,10 @@ struct FileRecord: Identifiable, Hashable, Sendable {
 	// search form that reuses the input's storage when nothing changes
 	static func sharedSearchForm(of inString: String) -> String {
 		let vForm = searchForm(of: inString)
-		return vForm == inString ? inString : vForm
+		// compare bytes: String's == ignores the normalization form, so a
+		// lowercase name stored decomposed would keep its decomposed bytes
+		// and miss every (composed) query typed with accents
+		return vForm.utf8.elementsEqual(inString.utf8) ? inString : vForm
 	}
 
 	// 64-bit FNV-1a offset basis and prime

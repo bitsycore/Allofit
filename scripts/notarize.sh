@@ -35,15 +35,22 @@ fi
 
 echo "==> Submitting $(basename "${vTarget}") for notarization (usually a few minutes)"
 vResult="${vWorkDir}/result.json"
+# notarytool can exit non-zero on a rejection too: keep going to print the
+# notary log, and only stop here when no verdict came back at all
+vExit=0
 xcrun notarytool submit "${vSubmission}" \
 	--key "${NOTARY_KEY_PATH}" \
 	--key-id "${NOTARY_KEY_ID}" \
 	--issuer "${NOTARY_ISSUER_ID}" \
 	--wait --timeout 30m \
-	--output-format json > "${vResult}"
+	--output-format json > "${vResult}" || vExit=$?
 
-vStatus="$(plutil -extract status raw -o - "${vResult}")"
-vSubmissionId="$(plutil -extract id raw -o - "${vResult}")"
+if ! vStatus="$(plutil -extract status raw -o - "${vResult}" 2>/dev/null)" \
+	|| ! vSubmissionId="$(plutil -extract id raw -o - "${vResult}" 2>/dev/null)"; then
+	echo "error: notarytool gave no verdict (exit ${vExit}):" >&2
+	cat "${vResult}" >&2
+	exit 1
+fi
 echo "==> Notarization ${vStatus} (submission ${vSubmissionId})"
 if [[ "${vStatus}" != "Accepted" ]]; then
 	xcrun notarytool log "${vSubmissionId}" \

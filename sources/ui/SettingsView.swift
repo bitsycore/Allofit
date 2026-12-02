@@ -224,6 +224,14 @@ private struct RootsTab: View {
 	@EnvironmentObject var prefs: Preferences
 	@EnvironmentObject var model: AppModel
 	@State private var selection: String?
+	// roots that can't be reached, and each root's canonical path, both
+	// checked in the background: a hung network share must not freeze
+	// Settings (each check can wait on the network)
+	@State private var unreachable: Set<String> = []
+	@State private var canonical: [String: String] = [:]
+
+	// how often the roots' availability is checked while the tab shows
+	private let kStatusRefreshSeconds: UInt64 = 5
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 10) {
@@ -269,13 +277,41 @@ private struct RootsTab: View {
 				.font(.caption)
 				.foregroundColor(.secondary)
 		}
+		.task(id: prefs.rootPaths) {
+			await refreshStatus()
+		}
+	}
+
+	// checks the roots' availability off the main thread, now and then every
+	// kStatusRefreshSeconds while the tab shows (cancelled when it goes away
+	// or the roots change)
+	private func refreshStatus() async {
+		while !Task.isCancelled {
+			let vPaths = prefs.rootPaths
+			let vStatus = await Task.detached(priority: .utility) {
+				var vCanonical: [String: String] = [:]
+				var vUnreachable = Set<String>()
+				for vPath in vPaths {
+					let vResolved = VolumeManager.canonicalPath(inPath: vPath)
+					vCanonical[vPath] = vResolved
+					if !VolumeManager.isReachable(inPath: vResolved) {
+						vUnreachable.insert(vPath)
+					}
+				}
+				return (vCanonical, vUnreachable)
+			}.value
+			if Task.isCancelled { return }
+			canonical = vStatus.0
+			unreachable = vStatus.1
+			try? await Task.sleep(nanoseconds: kStatusRefreshSeconds * 1_000_000_000)
+		}
 	}
 
 	// state shown next to a root: being indexed (with the count found so
 	// far), or unreachable (e.g. a network share that isn't mounted)
 	@ViewBuilder
 	private func rootStatus(for inPath: String) -> some View {
-		let vCanonical = VolumeManager.canonicalPath(inPath: inPath)
+		let vCanonical = canonical[inPath] ?? inPath
 		if let vScan = model.scans.first(where: { $0.path == vCanonical }) {
 			HStack(spacing: 6) {
 				ProgressView()
@@ -284,7 +320,7 @@ private struct RootsTab: View {
 					.font(.caption)
 					.foregroundColor(.secondary)
 			}
-		} else if !VolumeManager.isReachable(inPath: vCanonical) {
+		} else if unreachable.contains(inPath) {
 			Text("Not available")
 				.font(.caption)
 				.foregroundColor(.orange)

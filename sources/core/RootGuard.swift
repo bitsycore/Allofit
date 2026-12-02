@@ -34,12 +34,21 @@ struct RootGuard: Sendable {
 
 	// guard for inRoots as they are right now: checks which can be reached.
 	// inProtected are the protected roots, compared after canonicalization.
-	static func current(inRoots: [String], inProtected: [String]) -> RootGuard {
+	// With inTouching, only the roots holding one of those paths (or below
+	// one) are checked, the others count as reachable: a share that hangs
+	// then only slows down the batches that concern it.
+	static func current(inRoots: [String], inProtected: [String], inTouching: [String]? = nil) -> RootGuard {
 		let vRootSet = Set(inRoots)
 		let vProtected = inProtected
 			.map { VolumeManager.canonicalPath(inPath: $0) }
 			.filter { vRootSet.contains($0) }
-		return RootGuard(inOffline: inRoots.filter { !VolumeManager.isReachable(inPath: $0) },
+		var vChecked = inRoots
+		if let vPaths = inTouching {
+			vChecked = inRoots.filter { vRoot in
+				vPaths.contains { isAtOrBelow(inPath: $0, inRoot: vRoot) || isAtOrBelow(inPath: vRoot, inRoot: $0) }
+			}
+		}
+		return RootGuard(inOffline: vChecked.filter { !VolumeManager.isReachable(inPath: $0) },
 						 inProtected: vProtected)
 	}
 

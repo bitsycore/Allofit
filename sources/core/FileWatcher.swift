@@ -52,6 +52,17 @@ final class FileWatcher: @unchecked Sendable {
 	private var handler: ChangeHandler?
 	// guards stream/handler against concurrent access
 	private let lock = NSLock()
+	// serial queue the stream delivers on: batches arrive one at a time and
+	// in order (on a concurrent queue two batches could overlap, and the
+	// service applies them as they come)
+	private let queue = DispatchQueue(label: "allofit.fsevents", qos: .utility)
+	// marks code running on queue, so stop() can tell it's called from a callback
+	private let queueKey = DispatchSpecificKey<Bool>()
+
+	// sets up the delivery queue
+	init() {
+		queue.setSpecific(key: queueKey, value: true)
+	}
 
 	// stops the stream so its callback never outlives the watcher
 	deinit {
@@ -113,7 +124,7 @@ final class FileWatcher: @unchecked Sendable {
 			vFlags
 		) else { return }
 
-		FSEventStreamSetDispatchQueue(vStream, DispatchQueue.global(qos: .utility))
+		FSEventStreamSetDispatchQueue(vStream, queue)
 		FSEventStreamStart(vStream)
 		lock.lock()
 		stream = vStream
@@ -131,6 +142,11 @@ final class FileWatcher: @unchecked Sendable {
 			FSEventStreamStop(vRealStream)
 			FSEventStreamInvalidate(vRealStream)
 			FSEventStreamRelease(vRealStream)
+			// wait for a callback already running: it holds an unretained
+			// pointer to this watcher (unless we are that callback)
+			if DispatchQueue.getSpecific(key: queueKey) == nil {
+				queue.sync {}
+			}
 		}
 	}
 }

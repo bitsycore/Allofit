@@ -98,6 +98,30 @@ struct SearchEngineTests {
 		#expect(!Self.matches("/src/**/*.o", "/p/src/a/b/out.o"))
 	}
 
+	@Test func pathologicalGlobStaysFast() {
+		// many stars against a long path that almost matches: without the
+		// memo of failed states this backtracks exponentially
+		let vQuery = "\"**/a*a*a*a*a*a*a*a*a*a*b/\""
+		let vPath = "/" + Array(repeating: "aaaaaaaaaaaaaaaaaaaa", count: 6).joined(separator: "/") + "/x.txt"
+		let vStart = DispatchTime.now()
+		#expect(!Self.matches(vQuery, vPath))
+		let vMs = Double(DispatchTime.now().uptimeNanoseconds - vStart.uptimeNanoseconds) / 1_000_000
+		#expect(vMs < 500, "took \(vMs) ms")
+		// and the memo doesn't change the answers
+		#expect(Self.matches("\"**/a*b/\"", "/x/aaab/f.txt"))
+		#expect(Self.matches("\"/x/**/a*a*b/**/c/\"", "/x/q/aXaYb/r/s/c/f.txt"))
+		#expect(!Self.matches("\"/x/**/a*a*b/**/c/\"", "/x/q/aXaYb/r/s/cc/f.txt"))
+	}
+
+	@Test func decomposedLowercaseNamesMatchComposedQueries() {
+		// already lowercase, stored decomposed (as many macOS apps write
+		// names): its search form must still be the composed one
+		let vDecomposed = "re\u{0301}sume\u{0301}.pdf"
+		#expect(Self.matches("résumé", "/d/" + vDecomposed))
+		#expect(Self.matches("ext:pdf résumé", "/d/" + vDecomposed))
+		#expect(Self.matches("\"/d/caf\u{00E9}/\"", "/d/cafe\u{0301}/" + vDecomposed))
+	}
+
 	@Test func unicodeNormalizationAndCase() {
 		// name stored decomposed (NFD), query typed composed (NFC)
 		let vDecomposed = "Re\u{0301}sume\u{0301}.pdf"

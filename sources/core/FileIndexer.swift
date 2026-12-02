@@ -162,11 +162,9 @@ enum FileIndexer {
 			vName = inURL.lastPathComponent
 			vParentRaw = inURL.deletingLastPathComponent().path
 		}
-		let vParent = inInterner?.intern(vParentRaw)
 		return FileRecord(
 			name: vName,
-			parentPath: vParent?.path ?? vParentRaw,
-			parentLower: vParent?.folded,
+			folder: inInterner?.folder(forPath: vParentRaw) ?? Folder(path: vParentRaw),
 			size: Int64(vValues.fileSize ?? 0),
 			dateCreated: vValues.creationDate ?? .distantPast,
 			dateModified: vValues.contentModificationDate ?? .distantPast,
@@ -175,20 +173,22 @@ enum FileIndexer {
 	}
 }
 
-// PathInterner hands back one shared String instance per distinct value
-// (plus its search form), so the thousands of records of a directory share
-// a single parentPath / parentLower buffer instead of each holding a copy. Not thread-safe: use one
-// per walk / load.
+// PathInterner hands back one shared Folder per distinct path, so the
+// entries of a directory share their folder (path, search form, hashes)
+// instead of each holding a copy. Not thread-safe: use one per walk.
 final class PathInterner {
 
-	// distinct value -> (shared instance, shared search form)
-	private var table: [String: (path: String, folded: String)] = [:]
+	// path -> its shared folder
+	private var table: [String: Folder] = [:]
 
-	// returns the shared instance equal to inString and its search form
-	func intern(_ inString: String) -> (path: String, folded: String) {
-		if let vShared = table[inString] { return vShared }
-		let vEntry = (path: inString, folded: FileRecord.sharedSearchForm(of: inString))
-		table[inString] = vEntry
-		return vEntry
+	// every folder handed out so far
+	var folders: [Folder] { Array(table.values) }
+
+	// returns the shared folder for inPath
+	func folder(forPath inPath: String) -> Folder {
+		if let vShared = table[inPath] { return vShared }
+		let vFolder = Folder(path: inPath)
+		table[inPath] = vFolder
+		return vFolder
 	}
 }

@@ -242,13 +242,14 @@ final class WindowSearchModel: ObservableObject {
 					self?.publish(inResults: vTop, inCount: vCount, inHighlights: vHighlights, inMilliseconds: vQuickMs)
 				}
 			}
-			let vAll = ResultList(inStore: vRecords, inPositions: ResultSorter.topPositions(
+			// the complete sort stops as soon as a newer search replaces this one
+			guard let vSorted = ResultSorter.sorted(
 				inRecords: vRecords,
 				inPositions: vPositions,
-				inLimit: vCount,
-				inDescriptor: vSort
-			))
-			if Task.isCancelled { return }
+				inDescriptor: vSort,
+				inIsCancelled: { Task.isCancelled }
+			), !Task.isCancelled else { return }
+			let vAll = ResultList(inStore: vRecords, inPositions: vSorted)
 			let vFinalMs: Double? = (inProgressive && vCount > WindowSearchModel.kQuickRows)
 				? nil
 				: Double(DispatchTime.now().uptimeNanoseconds - vStartedAt.uptimeNanoseconds) / 1_000_000
@@ -275,11 +276,27 @@ final class WindowSearchModel: ObservableObject {
 			nonisolated(unsafe) let vOutBase = vOut.baseAddress!
 			DispatchQueue.concurrentPerform(iterations: vChunkCount) { vChunk in
 				if inCancelled.isSet { return }
-				let vRecords = inRecords.chunk(at: vChunk)
 				let vBase = Int32(vChunk << RecordStore.kShift)
 				var vLocal: [Int32] = []
-				for (vI, vRecord) in vRecords.enumerated() where inEngine.match(inRecord: vRecord) {
-					vLocal.append(vBase + Int32(vI))
+				// read the columns in place: no record is built. Search forms
+				// not stored are folded into scratch buffers, a folder's once
+				// for its run of entries.
+				let vRecords = inRecords.chunk(at: vChunk)
+				let vNameScratch = FoldScratch()
+				let vFolderScratch = FoldScratch()
+				var vLastFolder: Folder?
+				var vFolderLower = UnsafeBufferPointer<UInt8>(start: nil, count: 0)
+				for vI in 0..<vRecords.count {
+					let vFolder = vRecords.folders[vI]
+					if vFolder !== vLastFolder {
+						vFolderLower = vFolderScratch.resolve(vFolder.searchText)
+						vLastFolder = vFolder
+					}
+					if inEngine.match(inIsDirectory: vRecords.isDirectory(vI),
+									  inFolderLower: vFolderLower,
+									  inNameLower: vNameScratch.resolve(vRecords.searchText(vI))) {
+						vLocal.append(vBase + Int32(vI))
+					}
 				}
 				(vOutBase + vChunk).pointee = vLocal
 			}

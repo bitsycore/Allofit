@@ -211,7 +211,7 @@ struct ResultsTable: NSViewRepresentable {
 			let vWanted = Set(parent.selection.map(\.id))
 			var vRows = IndexSet()
 			if !vWanted.isEmpty {
-				for vRow in 0..<records.count where vWanted.contains(records[vRow].id) {
+				for vRow in 0..<records.count where vWanted.contains(records.id(at: vRow)) {
 					vRows.insert(vRow)
 					if vRows.count == vWanted.count { break }
 				}
@@ -234,7 +234,7 @@ struct ResultsTable: NSViewRepresentable {
 		private func selectedIds(inTable: NSTableView) -> Set<FileRecord.ID> {
 			var vIds = Set<FileRecord.ID>()
 			for vRow in inTable.selectedRowIndexes where vRow < records.count {
-				vIds.insert(records[vRow].id)
+				vIds.insert(records.id(at: vRow))
 			}
 			return vIds
 		}

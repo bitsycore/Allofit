@@ -69,7 +69,7 @@ struct IndexStateTests {
 		#expect(Self.paths(vState) == ["/r", "/r/c.txt"])
 		// lookup stays consistent after swap-removal
 		for (vPos, vRecord) in vState.records.enumerated() {
-			#expect(vState.positions[vRecord.id] == vPos)
+			#expect(vState.position(of: vRecord.id) == vPos)
 		}
 	}
 
@@ -126,13 +126,86 @@ struct IndexStateTests {
 	}
 
 	@Test func fullSortMatchesComparatorForNumericKeys() {
-		let vRecords = (0..<3000).map { Self.file("/r/f\($0)", size: Int64(($0 * 7919) % 97)) }
+		let vRecords = RecordStore((0..<3000).map { Self.file("/r/f\($0)", size: Int64(($0 * 7919) % 97)) })
 		let vPositions = (0..<Int32(vRecords.count)).map { $0 }
 		for vSort in [FileSortDescriptor.sizeAscending, .sizeDescending] {
 			let vFull = ResultSorter.topPositions(inRecords: vRecords, inPositions: vPositions, inLimit: vRecords.count, inDescriptor: vSort)
 			let vHeap = ResultSorter.topPositions(inRecords: vRecords, inPositions: vPositions, inLimit: 100, inDescriptor: vSort)
 			#expect(Array(vFull.prefix(100)) == vHeap, "sort \(vSort.rawValue)")
 		}
+	}
+
+	@Test func textSortsMatchTheirComparator() {
+		// shared prefixes, case and accents (decomposed on disk), same names
+		// in different folders, and names shorter than the 8-byte prefix
+		let vNames = ["report_2024_final.txt", "report_2024_draft.txt", "Report_2024_a.txt", "a", "ab", "abc",
+					  "Re\u{0301}sume\u{0301}.pdf", "résumé.doc", "zeta", "Zeta", "été", "eta", "readme"]
+		let vFolders = ["/r/Alpha", "/r/alpha2", "/r/b\u{0301}", "/r/beta/sub", "/r/Beta"]
+		var vRecords: [FileRecord] = []
+		for (vI, vName) in vNames.enumerated() {
+			for vFolder in vFolders where (vI + vFolder.count) % 2 == 0 || vName.count < 4 {
+				vRecords.append(Self.file(vFolder + "/" + vName))
+			}
+		}
+		let vStore = RecordStore(vRecords)
+		let vPositions = (0..<Int32(vRecords.count)).map { $0 }
+		for vSort in [FileSortDescriptor.nameAscending, .nameDescending, .pathAscending, .pathDescending] {
+			let vFull = ResultSorter.sorted(inRecords: vStore, inPositions: vPositions, inDescriptor: vSort)
+			// reference: String comparisons on the search forms, ties by id
+			// (its low 32 bits first, like the sorter)
+			let vDescending = vSort == .nameDescending || vSort == .pathDescending
+			let vByPath = vSort == .pathAscending || vSort == .pathDescending
+			let vReference = vPositions.sorted { vA, vB in
+				let vRa = vRecords[Int(vA)]
+				let vRb = vRecords[Int(vB)]
+				if vByPath && vRa.parentLower != vRb.parentLower {
+					return vDescending ? vRa.parentLower > vRb.parentLower : vRa.parentLower < vRb.parentLower
+				}
+				if vRa.nameLower != vRb.nameLower {
+					return vDescending ? vRa.nameLower > vRb.nameLower : vRa.nameLower < vRb.nameLower
+				}
+				let vLowA = UInt32(truncatingIfNeeded: vRa.id)
+				let vLowB = UInt32(truncatingIfNeeded: vRb.id)
+				return vLowA != vLowB ? vLowA < vLowB : vRa.id < vRb.id
+			}
+			#expect(vFull == vReference, "sort \(vSort.rawValue)")
+			// and the first rows agree with the complete order
+			let vHeap = ResultSorter.topPositions(inRecords: vStore, inPositions: vPositions, inLimit: 7, inDescriptor: vSort)
+			#expect(vHeap == Array(vReference.prefix(7)), "top \(vSort.rawValue)")
+		}
+	}
+
+	@Test func sortStopsWhenCancelled() {
+		let vRecords = RecordStore((0..<100_000).map { Self.file("/r/f\(($0 * 7919) % 100_003)") })
+		let vPositions = (0..<Int32(vRecords.count)).map { $0 }
+		for vSort in [FileSortDescriptor.nameAscending, .sizeDescending] {
+			#expect(ResultSorter.sorted(inRecords: vRecords, inPositions: vPositions, inDescriptor: vSort,
+										inIsCancelled: { true }) == nil)
+			#expect(ResultSorter.sorted(inRecords: vRecords, inPositions: vPositions, inDescriptor: vSort)?.count == vRecords.count)
+		}
+	}
+
+	@Test func changesInsideHiddenFoldersAreNotStatted() {
+		let vRoots = ["/r", "/u/.config"]
+		#expect(IndexState.isInsideHiddenFolder(inPath: "/r/p/.git/objects/ab/cd", inRoots: vRoots))
+		#expect(IndexState.isInsideHiddenFolder(inPath: "/r/.DS_Store", inRoots: vRoots))
+		#expect(!IndexState.isInsideHiddenFolder(inPath: "/r/p/a.b/c", inRoots: vRoots))
+		// a dot-named root is indexed as usual, its hidden subfolders aren't
+		#expect(!IndexState.isInsideHiddenFolder(inPath: "/u/.config/app/x", inRoots: vRoots))
+		#expect(IndexState.isInsideHiddenFolder(inPath: "/u/.config/.cache/x", inRoots: vRoots))
+		#expect(!IndexState.isInsideHiddenFolder(inPath: "/elsewhere/.git/x", inRoots: vRoots))
+		#expect(IndexState.isInsideHiddenFolder(inPath: "/.Trash/x", inRoots: ["/"]))
+		// rescans in there are dropped too (no walk of a .build folder)
+		let vChanges = [
+			FSChange(path: "/r/p/.build/debug/x.o", flags: 0, eventId: 1),
+			FSChange(path: "/r/p/.build", flags: FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs), eventId: 2)
+		]
+		let vResolved = IndexState.resolve(inChanges: vChanges,
+										   inExclusions: ExclusionMatcher(inExclusions: []),
+										   inRoots: vRoots)
+		#expect(vResolved.rescans.isEmpty)
+		#expect(vResolved.upserts.isEmpty)
+		#expect(Set(vResolved.removals) == ["/r/p/.build/debug/x.o", "/r/p/.build"])
 	}
 
 	@Test func caseOnlyRenameDropsTheOldSpelling() throws {
@@ -291,7 +364,7 @@ struct IndexStateTests {
 	}
 
 	@Test func topSelectionMatchesFullSort() {
-		let vRecords = (0..<5000).map { Self.file("/r/f\($0 % 977)-\($0).txt", size: Int64(($0 * 7919) % 1013)) }
+		let vRecords = RecordStore((0..<5000).map { Self.file("/r/f\($0 % 977)-\($0).txt", size: Int64(($0 * 7919) % 1013)) })
 		let vPositions = (0..<Int32(vRecords.count)).map { $0 }
 		for vSort in FileSortDescriptor.allCases {
 			let vTop = ResultSorter.top(inRecords: vRecords, inPositions: vPositions, inLimit: 100, inDescriptor: vSort)
@@ -304,11 +377,167 @@ struct IndexStateTests {
 		let vUrl = FileManager.default.temporaryDirectory
 			.appendingPathComponent("allofit-test-\(UUID().uuidString).bin")
 		defer { try? FileManager.default.removeItem(at: vUrl) }
-		let vRecords = Array(Self.sampleState().records)
-		IndexStore.save(inRecords: vRecords, inLastEventId: 42, to: vUrl)
+		// several chunks, names with accents (both forms), upper case, a
+		// garbage-holding arena (replaced and removed entries)
+		var vState = IndexState(inRecords: [Self.dir("/r")])
+		let vNames = ["Report.TXT", "re\u{0301}sume\u{0301}.pdf", "Été", "a", "ß.md", String(repeating: "x", count: 200)]
+		for vI in 0..<(RecordStore.kChunkSize * 2 + 77) {
+			vState.upsert(Self.file("/r/d\(vI % 50)/\(vNames[vI % vNames.count])-\(vI)", size: Int64(vI)))
+		}
+		for vI in 0..<50 { vState.upsert(Self.dir("/r/d\(vI)")) }
+		vState.upsert(Self.file("/r/d3/Report.TXT-3", size: 999_999))
+		vState.removeSubtrees(inPaths: ["/r/d7"])
+		let vRecords = Array(vState.records)
+		IndexStore.save(inStore: vState.records, inLastEventId: 42, to: vUrl)
 		let vLoaded = try #require(IndexStore.load(from: vUrl))
 		#expect(vLoaded.lastEventId == 42)
-		#expect(vLoaded.records == vRecords)
+		#expect(Array(vLoaded.store) == vRecords)
+		// the loaded state finds every entry and shares folders
+		let vReloaded = vLoaded.makeState()
+		#expect(vReloaded.count == vState.count)
+		#expect(vReloaded.contains(inPath: "/r/d3/Report.TXT-3"))
+		#expect(vReloaded.contains(inPath: "/r/d1/re\u{0301}sume\u{0301}.pdf-1"))
+		#expect(vReloaded.contains(inPath: "/r/d1/résumé.pdf-1"))
+		#expect(!vReloaded.contains(inPath: "/r/d7/a-7"))
+		#expect(vLoaded.folders.count == 50 + 1)
+	}
+
+	@Test func legacyCacheStillLoads() throws {
+		let vUrl = FileManager.default.temporaryDirectory
+			.appendingPathComponent("allofit-test-\(UUID().uuidString).bin")
+		defer { try? FileManager.default.removeItem(at: vUrl) }
+		// version 2: [magic][2][payload size] + LZ4 of [event][count] and
+		// whole records (id, size, created, modified as seconds since 1970,
+		// flags, name, parent)
+		var vPayload = Data()
+		func u32(_ inV: UInt32) { var vV = inV.littleEndian; withUnsafeBytes(of: &vV) { vPayload.append(contentsOf: $0) } }
+		func u64(_ inV: UInt64) { var vV = inV.littleEndian; withUnsafeBytes(of: &vV) { vPayload.append(contentsOf: $0) } }
+		func text(_ inV: String) { u32(UInt32(inV.utf8.count)); vPayload.append(contentsOf: Array(inV.utf8)) }
+		u64(77)
+		u64(2)
+		for (vName, vParent, vDir) in [("r", "/", true), ("Notes.txt", "/r", false)] {
+			u64(0)
+			u64(12)
+			u64(Double(1_000).bitPattern)
+			u64(Double(2_000).bitPattern)
+			vPayload.append(vDir ? 1 : 0)
+			text(vName)
+			text(vParent)
+		}
+		let vCompressed = try (vPayload as NSData).compressed(using: .lz4) as Data
+		var vFile = Data()
+		var vHeader: [UInt32] = [0x415A_4C46, 2]
+		vFile.append(Data(bytes: &vHeader, count: 8))
+		var vSize = UInt64(vPayload.count)
+		vFile.append(Data(bytes: &vSize, count: 8))
+		vFile.append(vCompressed)
+		try vFile.write(to: vUrl)
+		let vLoaded = try #require(IndexStore.load(from: vUrl))
+		#expect(vLoaded.lastEventId == 77)
+		let vState = vLoaded.makeState()
+		#expect(vState.contains(inPath: "/r/Notes.txt"))
+		let vNotes = try #require(Array(vLoaded.store).first { $0.name == "Notes.txt" })
+		#expect(vNotes.dateModified == Date(timeIntervalSince1970: 2_000))
+		#expect(vNotes.size == 12)
+		#expect(vNotes.nameLower == "notes.txt")
+	}
+
+	@Test func folderIdsMatchPathHashes() {
+		for vParent in ["", "/", "/r", "/Users/Me/Été", "/u/cafe\u{0301}", "/x/日本"] {
+			let vFolder = Folder(path: vParent)
+			for vName in ["a.txt", "/", "Re\u{0301}sume\u{0301}", "résumé", "\u{0301}x", "日本語.md"] {
+				#expect(vFolder.childId(inName: vName) == FileRecord.pathHash(inParent: vParent, inName: vName),
+						"\(vParent) + \(vName)")
+			}
+		}
+		#expect(Folder(path: "/u/cafe\u{0301}").lower == "/u/café")
+	}
+
+	@Test func columnStoreReplacesMovesAndCompacts() {
+		var vStore = RecordStore()
+		let vTotal = RecordStore.kChunkSize + 100
+		for vI in 0..<vTotal { vStore.append(Self.file("/r/File\(vI).txt")) }
+		let vSnapshot = vStore
+		// a longer name, then the same name again (no new bytes)
+		vStore[3] = Self.file("/r/" + String(repeating: "Long", count: 30))
+		vStore[4] = Self.file("/r/File4.txt", size: 5)
+		#expect(vStore[3].nameLower == String(repeating: "long", count: 30))
+		#expect(vStore[4].size == 5)
+		#expect(vSnapshot[3].name == "File3.txt")
+		// moving the last entry into another chunk, then within a chunk
+		let vLastId = vStore.id(at: vTotal - 1)
+		#expect(vStore.removeSwapping(at: 10) == vLastId)
+		#expect(vStore[10].name == "File\(vTotal - 1).txt")
+		let vMoved = vStore.removeSwapping(at: RecordStore.kChunkSize + 2)
+		#expect(vMoved == vStore.id(at: RecordStore.kChunkSize + 2))
+		#expect(vStore.count == vTotal - 2)
+		// many replacements leave garbage that compaction drops
+		for vRound in 0..<40 {
+			for vI in 0..<1000 { vStore[vI] = Self.file("/r/Round\(vRound)-\(vI).txt") }
+		}
+		#expect(vStore[999].name == "Round39-999.txt")
+		let vCompact = vStore.compacted()
+		#expect(Array(vCompact) == Array(vStore))
+		#expect(vSnapshot[999].name == "File999.txt")
+		// files created and deleted over and over while a window holds a
+		// snapshot: the last chunk's arena can't be truncated in place, but
+		// its garbage is reclaimed
+		for vRound in 0..<3000 {
+			let vHeld = vStore
+			for vI in 0..<20 { vStore.append(Self.file("/r/temp-\(vRound)-\(vI)-with-a-long-name.tmp")) }
+			for _ in 0..<20 { vStore.removeLast() }
+			withExtendedLifetime(vHeld) {}
+		}
+		#expect(vStore.chunk(at: vStore.chunkCount - 1).arena.count < 1 << 20)
+		#expect(Array(vStore.compacted()) == Array(vStore))
+	}
+
+	@Test func positionTableAgreesWithADictionary() {
+		// random upserts and removals, enough to grow the table several
+		// times and to exercise backward-shift deletion in long runs
+		var vState = IndexState(inRecords: [Self.dir("/r")])
+		var vExpected = Set<String>(["/r"])
+		var vSeed: UInt64 = 42
+		// deterministic pseudo-random numbers
+		func next(_ inBound: Int) -> Int {
+			vSeed = vSeed &* 6364136223846793005 &+ 1442695040888963407
+			return Int((vSeed >> 33) % UInt64(inBound))
+		}
+		for vRound in 0..<20_000 {
+			let vPath = "/r/f\(next(3000))"
+			if next(3) == 0 {
+				vState.removeSubtrees(inPaths: [vPath])
+				vExpected.remove(vPath)
+			} else {
+				vState.upsert(Self.file(vPath, size: Int64(vRound)))
+				vExpected.insert(vPath)
+			}
+		}
+		#expect(Set(Self.paths(vState)) == vExpected)
+		for (vPos, vRecord) in vState.records.enumerated() {
+			#expect(vState.position(of: vRecord.id) == vPos)
+		}
+		for vI in 0..<3000 where !vExpected.contains("/r/f\(vI)") {
+			#expect(!vState.contains(inPath: "/r/f\(vI)"))
+		}
+		let vCompact = vState.compacted()
+		for (vPos, vRecord) in vCompact.records.enumerated() {
+			#expect(vCompact.position(of: vRecord.id) == vPos)
+		}
+	}
+
+	@Test func siblingsShareTheirFolder() {
+		var vState = IndexState(inRecords: [Self.dir("/r"), Self.dir("/r/a")])
+		vState.upsert(Self.file("/r/a/1.txt"))
+		vState.upsert(Self.file("/r/a/2.txt"))
+		vState.upsert(Self.file("/r/a/1.txt", size: 9))
+		let vFolders = vState.records.filter { $0.parentPath == "/r/a" }.map(\.folder)
+		#expect(vFolders.count == 2)
+		#expect(vFolders[0] === vFolders[1])
+		// folders of deleted entries are dropped when the state is compacted
+		for vI in 0..<500 { vState.upsert(Self.file("/r/a/tmp\(vI)/x.txt")) }
+		vState.removeSubtrees(inPaths: (0..<500).map { "/r/a/tmp\($0)/x.txt" })
+		#expect(vState.compacted().folderCount == 3)	// "/", "/r", "/r/a"
 	}
 
 	// ===========================

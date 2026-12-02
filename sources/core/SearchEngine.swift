@@ -111,9 +111,24 @@ struct SearchEngine: Sendable {
 
 	// returns true if the record satisfies every AND-group of the query
 	func match(inRecord: FileRecord) -> Bool {
+		var vName = inRecord.nameLower
+		var vFolder = inRecord.parentLower
+		return vName.withUTF8 { vNameBytes in
+			vFolder.withUTF8 { vFolderBytes in
+				match(inIsDirectory: inRecord.isDirectory, inFolderLower: vFolderBytes, inNameLower: vNameBytes)
+			}
+		}
+	}
+
+	// match on an entry's values as stored in the index: whether it's a
+	// directory, and the search forms of its folder and name
+	func match(inIsDirectory: Bool,
+			   inFolderLower: UnsafeBufferPointer<UInt8>,
+			   inNameLower: UnsafeBufferPointer<UInt8>) -> Bool {
 		for vGroup in groups {
 			var vAny = false
-			for vTerm in vGroup where SearchEngine.matches(inTerm: vTerm, inRecord: inRecord) {
+			for vTerm in vGroup where SearchEngine.matches(inTerm: vTerm, inIsDirectory: inIsDirectory,
+														   inFolderLower: inFolderLower, inNameLower: inNameLower) {
 				vAny = true
 				break
 			}
@@ -219,57 +234,53 @@ struct SearchEngine: Sendable {
 	// MARK: Matching
 	// ===========================
 
-	// evaluates one term (including its negation) against a record
-	private static func matches(inTerm: Term, inRecord: FileRecord) -> Bool {
+	// evaluates one term (including its negation) against an entry
+	private static func matches(inTerm: Term,
+								inIsDirectory: Bool,
+								inFolderLower: UnsafeBufferPointer<UInt8>,
+								inNameLower: UnsafeBufferPointer<UInt8>) -> Bool {
 		var vResult = true
-		if let vDir = inTerm.requiresDirectory, vDir != inRecord.isDirectory {
+		if let vDir = inTerm.requiresDirectory, vDir != inIsDirectory {
 			vResult = false
 		} else if let vPattern = inTerm.pattern {
 			if inTerm.matchesPath {
-				vResult = matchesPath(inPattern: vPattern, inFoldedParent: inRecord.parentLower, inFoldedName: inRecord.nameLower)
+				vResult = matchesPath(inPattern: vPattern, inParentBytes: inFolderLower, inNameBytes: inNameLower)
 			} else {
-				vResult = matches(inPattern: vPattern, inTarget: inRecord.nameLower)
+				vResult = matches(inPattern: vPattern, inBytes: inNameLower)
 			}
 		}
 		return inTerm.negated ? !vResult : vResult
 	}
 
 	// runs a pattern against an already case-folded name
-	private static func matches(inPattern: Pattern, inTarget: String) -> Bool {
-		var vTarget = inTarget
-		return vTarget.withUTF8 { vBytes in
-			switch inPattern {
-				case .substring(let vNeedle):
-					return containsBytes(inHaystack: vBytes, inNeedle: vNeedle)
-				case .glob(let vGlob):
-					return vGlob.withUnsafeBufferPointer { globMatch(inPattern: $0, inText: vBytes) }
-				case .pathGlob(let vGlob):
-					return vGlob.withUnsafeBufferPointer {
-						pathGlobMatch(inPattern: $0, inText: JoinedBytes(inHead: UnsafeBufferPointer(start: nil, count: 0), inTail: vBytes))
-					}
-				case .extensions(let vExts):
-					return hasExtension(inName: vBytes, inExtensions: vExts)
-			}
+	private static func matches(inPattern: Pattern, inBytes: UnsafeBufferPointer<UInt8>) -> Bool {
+		switch inPattern {
+			case .substring(let vNeedle):
+				return containsBytes(inHaystack: inBytes, inNeedle: vNeedle)
+			case .glob(let vGlob):
+				return vGlob.withUnsafeBufferPointer { globMatch(inPattern: $0, inText: inBytes) }
+			case .pathGlob(let vGlob):
+				return vGlob.withUnsafeBufferPointer {
+					pathGlobMatch(inPattern: $0, inText: JoinedBytes(inHead: UnsafeBufferPointer(start: nil, count: 0), inTail: inBytes))
+				}
+			case .extensions(let vExts):
+				return hasExtension(inName: inBytes, inExtensions: vExts)
 		}
 	}
 
 	// runs a path pattern against folder + "/" + name without building the
 	// joined string (both parts already case-folded)
-	private static func matchesPath(inPattern: Pattern, inFoldedParent: String, inFoldedName: String) -> Bool {
-		var vName = inFoldedName
-		var vParent = inFoldedParent
-		return vName.withUTF8 { vNameBytes in
-			vParent.withUTF8 { vParentBytes in
-				let vText = JoinedBytes(inHead: vParentBytes, inTail: vNameBytes)
-				switch inPattern {
-					case .substring(let vNeedle):
-						return joinedContains(inText: vText, inNeedle: vNeedle)
-					case .pathGlob(let vGlob), .glob(let vGlob):
-						return vGlob.withUnsafeBufferPointer { pathGlobMatch(inPattern: $0, inText: vText) }
-					case .extensions(let vExts):
-						return hasExtension(inName: vNameBytes, inExtensions: vExts)
-				}
-			}
+	private static func matchesPath(inPattern: Pattern,
+									inParentBytes: UnsafeBufferPointer<UInt8>,
+									inNameBytes: UnsafeBufferPointer<UInt8>) -> Bool {
+		let vText = JoinedBytes(inHead: inParentBytes, inTail: inNameBytes)
+		switch inPattern {
+			case .substring(let vNeedle):
+				return joinedContains(inText: vText, inNeedle: vNeedle)
+			case .pathGlob(let vGlob), .glob(let vGlob):
+				return vGlob.withUnsafeBufferPointer { pathGlobMatch(inPattern: $0, inText: vText) }
+			case .extensions(let vExts):
+				return hasExtension(inName: inNameBytes, inExtensions: vExts)
 		}
 	}
 
@@ -361,21 +372,78 @@ struct SearchEngine: Sendable {
 	// everything inside that folder.
 	private static func pathGlobMatch(inPattern: UnsafeBufferPointer<UInt8>, inText: JoinedBytes) -> Bool {
 		let kSlash = UInt8(ascii: "/")
+		var vMemo = GlobMemo(inPatternCount: inPattern.count, inTextCount: inText.count)
 		if inPattern.first == kSlash {
-			return pathGlobFrom(inPattern: inPattern, inP: 0, inText: inText, inT: 0)
+			return pathGlobFrom(inPattern: inPattern, inP: 0, inText: inText, inT: 0, inMemo: &vMemo)
 		}
 		for vStart in 0..<inText.count where vStart == 0 || inText[vStart - 1] == kSlash {
-			if pathGlobFrom(inPattern: inPattern, inP: 0, inText: inText, inT: vStart) { return true }
+			if pathGlobFrom(inPattern: inPattern, inP: 0, inText: inText, inT: vStart, inMemo: &vMemo) { return true }
 		}
 		return false
 	}
 
-	// recursive matcher behind pathGlobMatch, starting at pattern index
-	// inP and text index inT
+	// GlobMemo remembers the (pattern, text) positions already known not to
+	// match, so a pattern with several stars can't retry the same suffix
+	// combinatorially (`*e*e*e*e*/x` on a long path was exponential). Only
+	// allocated once a path takes more than kMemoAfterCalls attempts.
+	private struct GlobMemo {
+
+		// attempts before the memo is allocated (cheap paths never pay)
+		static let kMemoAfterCalls = 64
+
+		// row width of the (pattern, text) grid
+		let width: Int
+		// size of the grid
+		let size: Int
+		// attempts so far
+		var calls = 0
+		// failed states, one bit each (empty until allocated)
+		var failed: [UInt64] = []
+
+		// memo for a pattern and a text of the given lengths
+		init(inPatternCount: Int, inTextCount: Int) {
+			width = inTextCount + 1
+			size = (inPatternCount + 1) * width
+		}
+
+		// true when the state is known to fail
+		mutating func isKnownFailure(inP: Int, inT: Int) -> Bool {
+			calls += 1
+			if failed.isEmpty {
+				guard calls > Self.kMemoAfterCalls else { return false }
+				failed = [UInt64](repeating: 0, count: (size + 63) / 64)
+			}
+			let vBit = inP * width + inT
+			return failed[vBit >> 6] & (1 << UInt64(vBit & 63)) != 0
+		}
+
+		// records a failed state (once the memo exists)
+		mutating func noteFailure(inP: Int, inT: Int) {
+			guard !failed.isEmpty else { return }
+			let vBit = inP * width + inT
+			failed[vBit >> 6] |= 1 << UInt64(vBit & 63)
+		}
+	}
+
+	// memoized entry to pathGlobScan: a state that failed once fails again
 	private static func pathGlobFrom(inPattern: UnsafeBufferPointer<UInt8>,
 									 inP: Int,
 									 inText: JoinedBytes,
-									 inT: Int) -> Bool {
+									 inT: Int,
+									 inMemo: inout GlobMemo) -> Bool {
+		if inMemo.isKnownFailure(inP: inP, inT: inT) { return false }
+		let vMatched = pathGlobScan(inPattern: inPattern, inP: inP, inText: inText, inT: inT, inMemo: &inMemo)
+		if !vMatched { inMemo.noteFailure(inP: inP, inT: inT) }
+		return vMatched
+	}
+
+	// recursive matcher behind pathGlobMatch, starting at pattern index
+	// inP and text index inT
+	private static func pathGlobScan(inPattern: UnsafeBufferPointer<UInt8>,
+									 inP: Int,
+									 inText: JoinedBytes,
+									 inT: Int,
+									 inMemo: inout GlobMemo) -> Bool {
 		let kSlash = UInt8(ascii: "/")
 		let kStar = UInt8(ascii: "*")
 		let kQuestion = UInt8(ascii: "?")
@@ -389,12 +457,12 @@ struct SearchEngine: Sendable {
 					let vNext = vP + 2
 					// "**/" also matches zero folders ("a/**/b" matches "a/b")
 					if vNext < inPattern.count && inPattern[vNext] == kSlash,
-					   pathGlobFrom(inPattern: inPattern, inP: vNext + 1, inText: inText, inT: vT) {
+					   pathGlobFrom(inPattern: inPattern, inP: vNext + 1, inText: inText, inT: vT, inMemo: &inMemo) {
 						return true
 					}
 					var vTry = vT
 					while true {
-						if pathGlobFrom(inPattern: inPattern, inP: vNext, inText: inText, inT: vTry) { return true }
+						if pathGlobFrom(inPattern: inPattern, inP: vNext, inText: inText, inT: vTry, inMemo: &inMemo) { return true }
 						if vTry >= inText.count { return false }
 						vTry += 1
 					}
@@ -402,7 +470,7 @@ struct SearchEngine: Sendable {
 				// "*": any run of characters inside one folder name
 				var vTry = vT
 				while true {
-					if pathGlobFrom(inPattern: inPattern, inP: vP + 1, inText: inText, inT: vTry) { return true }
+					if pathGlobFrom(inPattern: inPattern, inP: vP + 1, inText: inText, inT: vTry, inMemo: &inMemo) { return true }
 					if vTry >= inText.count || inText[vTry] == kSlash { return false }
 					vTry = nextScalar(in: inText, after: vTry)
 				}

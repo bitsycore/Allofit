@@ -68,13 +68,28 @@ enum AllofitService {
 		let vCurrentId = UInt64(FSEventsGetCurrentEventId())
 		var vSinceId = vCurrentId
 		var vToScan = vRoots
-		if let vCache = IndexStore.load(), vCache.lastEventId > 0, vCache.lastEventId <= vCurrentId {
-			var vIndex = IndexState(inRecords: vCache.records)
+		// the loaded cache is let go before the prune: its store shares
+		// chunks with the state, so each chunk the prune changes would
+		// otherwise be copied
+		var vResumed: (index: IndexState, eventId: UInt64, isLegacy: Bool)?
+		do {
+			if let vCache = IndexStore.load(), vCache.lastEventId > 0, vCache.lastEventId <= vCurrentId {
+				vResumed = (vCache.makeState(), vCache.lastEventId, vCache.isLegacy)
+			}
+		}
+		if var vIndex = vResumed?.index, let vEventId = vResumed?.eventId {
+			let vIsLegacy = vResumed?.isLegacy ?? false
+			vResumed = nil
 			let vPruned = vIndex.prune(inRoots: vRootSet, inExclusions: vMatcher, inIsHidden: FileIndexer.isHidden)
 			vToScan = vRoots.filter { !vIndex.contains(inPath: $0) }
-			vSinceId = vCache.lastEventId
+			vSinceId = vEventId
 			vState.index = vIndex
-			vState.dirty = vPruned > 0
+			// saves during the walk below keep the resume point: with 0, a
+			// restart mid-walk would throw this cache away and rescan all
+			vState.lastEventId = vEventId
+			// an index read from the older format is saved again soon in
+			// the current one
+			vState.dirty = vPruned > 0 || vIsLegacy
 			NSLog("[Allofit] resumed %d records from cache (%d pruned), replaying from event %llu",
 				  vIndex.count, vPruned, vSinceId)
 		}
@@ -93,15 +108,29 @@ enum AllofitService {
 			for vRoot in vToScan {
 				autoreleasepool {
 					NSLog("[Allofit] scanning %@", vRoot)
+					// the root's own entry goes in last: until then the root
+					// looks missing, so a walk cut short (restart, crash) is
+					// redone on the next start instead of counting as done
+					let vRootId = FileRecord.pathHash(vRoot)
+					var vRootRecord: FileRecord?
 					FileIndexer.walkRoot(inRoot: URL(fileURLWithPath: vRoot), inExclusions: vMatcher) { vBatch in
 						autoreleasepool {
 							vState.lock.lock()
 							for vRecord in vBatch {
-								vState.index.upsert(vRecord)
+								if vRecord.id == vRootId {
+									vRootRecord = vRecord
+								} else {
+									vState.index.upsert(vRecord)
+								}
 							}
 							vState.dirty = true
 							vState.lock.unlock()
 						}
+					}
+					if let vRecord = vRootRecord {
+						vState.lock.lock()
+						vState.index.upsert(vRecord)
+						vState.lock.unlock()
 					}
 				}
 			}
@@ -128,8 +157,9 @@ enum AllofitService {
 			autoreleasepool {
 				// stat() outside the lock so the autosave isn't blocked;
 				// changes below an unmounted root are ignored (RootGuard)
-				let vGuard = RootGuard.current(inRoots: vRoots, inProtected: vProtected)
-				let vResolved = IndexState.resolve(inChanges: vChanges, inExclusions: vMatcher, inGuard: vGuard)
+				let vGuard = RootGuard.current(inRoots: vRoots, inProtected: vProtected,
+											   inTouching: vChanges.map { $0.path })
+				let vResolved = IndexState.resolve(inChanges: vChanges, inExclusions: vMatcher, inGuard: vGuard, inRoots: vRoots)
 				vState.lock.lock()
 				let vResult = vState.index.apply(inChanges: vResolved, inRoots: vRootSet, inGuard: vGuard)
 				logKept(inRoots: vResult.spared)
@@ -155,7 +185,7 @@ enum AllofitService {
 					NSLog("[Allofit] rescanning %d subtree(s)", vResult.rescans.count)
 					let vFresh = walk(inPaths: vResult.rescans, inExclusions: vMatcher)
 					// checked after the walk: a share unmounted meanwhile looks empty
-					let vAfter = RootGuard.current(inRoots: vRoots, inProtected: vProtected)
+					let vAfter = RootGuard.current(inRoots: vRoots, inProtected: vProtected, inTouching: vResult.rescans)
 					vState.lock.lock()
 					logKept(inRoots: vState.index.replaceSubtrees(inRoots: vResult.rescans, inRecords: vFresh, inGuard: vAfter))
 					vState.dirty = true
@@ -271,7 +301,12 @@ enum AllofitService {
 					if !vShouldSave { return }
 					NSLog("[Allofit] autosaving %d records (RSS %.1f MB)",
 						  vSnapshot.count, processFootprintMB())
-					IndexStore.save(inRecords: vSnapshot, inLastEventId: vEventId)
+					if !IndexStore.save(inStore: vSnapshot, inLastEventId: vEventId) {
+						// not written (disk full...): still unsaved, retried later
+						inState.lock.lock()
+						inState.dirty = true
+						inState.lock.unlock()
+					}
 					vLastSaveAt = Date()
 					vSavesSinceCompact += 1
 					if vSavesSinceCompact >= kCompactEvery {
